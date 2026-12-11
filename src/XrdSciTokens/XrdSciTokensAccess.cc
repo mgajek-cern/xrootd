@@ -11,6 +11,7 @@
 
 #include <cctype>
 #include <ctime>
+#include <curl/curl.h>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -50,6 +51,43 @@ enum IssuerAuthz {
     Mapping = 0x04,
     Default = 0x07
 };
+
+size_t UserinfoWrite(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    auto *buf = static_cast<std::string *>(userdata);
+    size_t n = size * nmemb;
+    if (buf->size() + n > 64 * 1024) return 0;  // cap the response size
+    buf->append(ptr, n);
+    return n;
+}
+
+// Fetch the userinfo claims for a token; false on any failure (callers fail closed).
+// No cache needed: XrdSciTokens already caches the ACLs generated per token.
+bool GetUserinfo(const std::string &endpoint, const std::string &token,
+                 const std::string &ca_file, picojson::object &claims) {
+    CURL *curl = curl_easy_init();
+    if (!curl) return false;
+    std::string body;
+    std::string auth = "Authorization: Bearer " + token;
+    struct curl_slist *headers = curl_slist_append(nullptr, auth.c_str());
+    headers = curl_slist_append(headers, "Accept: application/json");
+    curl_easy_setopt(curl, CURLOPT_URL, endpoint.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, UserinfoWrite);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    if (!ca_file.empty()) curl_easy_setopt(curl, CURLOPT_CAINFO, ca_file.c_str());
+    auto rc = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    if (rc != CURLE_OK || status != 200) return false;
+    picojson::value v;
+    if (!picojson::parse(v, body).empty() || !v.is<picojson::object>()) return false;
+    claims = v.get<picojson::object>();
+    return true;
+}
 
 std::string LogMaskToString(int mask) {
     if (mask == LogMask::All) {return "all";}
@@ -303,6 +341,7 @@ struct IssuerConfig
                  const std::string &default_user,
                  const std::string &username_claim,
                  const std::string &groups_claim,
+                 const std::string &userinfo_endpoint,
                  const std::vector<MapRule> rules)
         : m_map_subject(map_subject || !username_claim.empty()),
           m_authz_strategy(authz_strategy),
@@ -311,6 +350,7 @@ struct IssuerConfig
           m_default_user(default_user),
           m_username_claim(username_claim),
           m_groups_claim(groups_claim),
+          m_userinfo_endpoint(userinfo_endpoint),
           m_base_paths(base_paths),
           m_restricted_paths(restricted_paths),
           m_map_rules(rules)
@@ -323,6 +363,7 @@ struct IssuerConfig
     const std::string m_default_user;
     const std::string m_username_claim;
     const std::string m_groups_claim;
+    const std::string m_userinfo_endpoint;
     const std::vector<std::string> m_base_paths;
     const std::vector<std::string> m_restricted_paths;
     const std::vector<MapRule> m_map_rules;
@@ -910,16 +951,54 @@ private:
         token_subject = std::string(value);
         free(value);
 
-        auto tmp_username = token_subject;
-        if (!config.m_username_claim.empty()) {
-            if (scitoken_get_claim_string(token, config.m_username_claim.c_str(), &value, &err_msg)) {
-                m_log.Log(LogMask::Warning, "GenerateAcls", "Failed to get token username:", err_msg);
-                free(err_msg);
-                scitoken_destroy(token);
+        // Optional userinfo enrichment for claims the access token lacks (e.g. EGI Check-in, LS AAI)
+        picojson::object userinfo;
+        bool userinfo_tried = false, have_userinfo = false;
+        auto fetch_userinfo = [&]() -> bool {
+            if (userinfo_tried) return have_userinfo;
+            userinfo_tried = true;
+            if (config.m_userinfo_endpoint.empty()) return false;
+            if (!GetUserinfo(config.m_userinfo_endpoint, authz, m_ca_file, userinfo)) {
+                m_log.Log(LogMask::Warning, "GenerateAcls", "userinfo request failed for issuer", config.m_name.c_str());
                 return false;
             }
-            tmp_username = std::string(value);
-            free(value);
+            // OIDC Core 5.3.2: userinfo sub must match the token sub
+            auto it = userinfo.find("sub");
+            if (it == userinfo.end() || !it->second.is<std::string>() ||
+                it->second.get<std::string>() != token_subject) {
+                m_log.Log(LogMask::Warning, "GenerateAcls", "userinfo sub does not match token sub");
+                return false;
+            }
+            have_userinfo = true;
+            return true;
+        };
+
+        if (groups_parsed.empty() && fetch_userinfo()) {
+            auto it = userinfo.find(config.m_groups_claim);
+            if (it != userinfo.end() && it->second.is<picojson::array>()) {
+                for (const auto &g : it->second.get<picojson::array>()) {
+                    if (g.is<std::string>()) groups_parsed.emplace_back(g.get<std::string>());
+                }
+            }
+        }
+
+        auto tmp_username = token_subject;
+        if (!config.m_username_claim.empty()) {
+            if (scitoken_get_claim_string(token, config.m_username_claim.c_str(), &value, &err_msg) == 0) {
+                tmp_username = std::string(value);
+                free(value);
+            } else {
+                m_log.Log(LogMask::Debug, "GenerateAcls", "Username claim not in token:", err_msg);
+                free(err_msg);
+                auto it = fetch_userinfo() ? userinfo.find(config.m_username_claim) : userinfo.end();
+                if (it == userinfo.end() || !it->second.is<std::string>()) {
+                    m_log.Log(LogMask::Warning, "GenerateAcls", "Failed to get token username from token or userinfo");
+                    scitoken_destroy(token);
+                    return false;
+                }
+                tmp_username = it->second.get<std::string>();
+            }
+            // Applies to usernames from the token and from userinfo alike
             if (!IsSafeUsername(tmp_username)) {
                 m_log.Log(LogMask::Warning, "GenerateAcls", "Token username claim contains unsafe characters; rejecting:", tmp_username.c_str());
                 scitoken_destroy(token);
@@ -1088,6 +1167,7 @@ private:
         if (tlsCtx) {
             auto params = tlsCtx->GetParams();
             if (params && !params->cafile.empty()) {
+                m_ca_file = params->cafile;
 #ifdef HAVE_SCITOKEN_CONFIG_SET_STR
                 scitoken_config_set_str("tls.ca_file", params->cafile.c_str(), nullptr);
 #else
@@ -1118,6 +1198,7 @@ private:
             }
         }
 
+        curl_global_init(CURL_GLOBAL_DEFAULT);  // libcurl < 7.84: global init is not thread-safe
         return Reconfig();
     }
 
@@ -1345,6 +1426,11 @@ private:
             auto map_subject = reader.GetBoolean(section, "map_subject", false);
             auto username_claim = reader.Get(section, "username_claim", "");
             auto groups_claim = reader.Get(section, "groups_claim", "wlcg.groups");
+            auto userinfo_endpoint = reader.Get(section, "userinfo_endpoint", "");
+            if (!userinfo_endpoint.empty() && userinfo_endpoint.rfind("https://", 0) != 0) {
+                m_log.Log(LogMask::Error, "Reconfig", "userinfo_endpoint must be https (ignoring):", userinfo_endpoint.c_str());
+                userinfo_endpoint.clear();
+            }
 
             auto authz_strategy_str = reader.Get(section, "authorization_strategy", "");
             uint32_t authz_strategy = 0;
@@ -1369,7 +1455,7 @@ private:
             issuers.emplace(std::piecewise_construct,
                             std::forward_as_tuple(issuer),
                             std::forward_as_tuple(name, issuer, base_paths, restricted_paths,
-                                                  map_subject, authz_strategy, default_user, username_claim, groups_claim, rules));
+                                                  map_subject, authz_strategy, default_user, username_claim, groups_claim, userinfo_endpoint, rules));
         }
 
         if (issuers.empty()) {
@@ -1443,6 +1529,7 @@ private:
     XrdSysError m_log;
     AuthzBehavior m_authz_behavior{AuthzBehavior::PASSTHROUGH};
     std::string m_cfg_file;
+    std::string m_ca_file;
 
     static constexpr uint64_t m_expiry_secs = 60;
 };

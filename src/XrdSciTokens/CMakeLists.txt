@@ -10,6 +10,8 @@ else()
   find_package(SciTokensCpp)
 endif()
 
+find_package(CURL REQUIRED)
+
 if(SciTokensCpp_FOUND)
   set(BUILD_SCITOKENS TRUE CACHE INTERNAL "")
 else()
@@ -27,6 +29,7 @@ target_link_libraries(${XrdAccSciTokens}
   PRIVATE
     XrdUtils
     XrdServer
+    CURL::libcurl
     ${SCITOKENS_CPP_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
     ${CMAKE_DL_LIBS}

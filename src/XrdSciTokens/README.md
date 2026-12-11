@@ -117,6 +117,9 @@ are:
       claim name.  If set, it overrides `map_subject` and `default_user`.
    - `groups_claim` (optional): Not all issuers put the desired groups in the `wlcg.groups` claim. To use an alternate claim
       as the groups, set this to the desired claim name. If not set, the default is `wlcg.groups`.
+   - `userinfo_endpoint` (optional): HTTPS URL of the issuer's userinfo endpoint. If the token lacks the
+      `username_claim` (or the groups claim), these claims are fetched from this endpoint; the userinfo `sub`
+      must match the token's `sub`, and any failure denies access.
    - `name_mapfile` (options): If set, then the referenced file is parsed as a JSON object and the specified mappings
       are applied to the username inside the XRootD framework.  See below for more information on the mapfile.
    -  `authorization_strategy` (optional): One or more authorizations to use from the token.  Multiple (space separated)
